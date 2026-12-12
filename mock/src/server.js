@@ -51,8 +51,8 @@ app.put('/mock/ws-messages-to-send', (req, res) => {
   res.json(global.wsMessagesToSend)
 })
 
-app.post('/auth/token', (req, res) => {
-  if (req.header('Authorization') !== 'Basic c29tZnk6c29tZnkrc2VjcmV0') {
+app.post('/auth/token/jwt', (req, res) => {
+  if (req.body.client_id !== 'somfy' || req.body.client_secret !== 'somfy+secret') {
     res.body = {
       error: 'unauthorized_client'
     }

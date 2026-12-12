@@ -17,7 +17,7 @@ use std::sync::Arc;
 use crate::auth::SomfyAuthMiddlewareBuilder;
 
 const API_BASE_URL: &str = "https://api.myfox.io/v3";
-const AUTH_BASE_URL: &str = "https://accounts.somfy.com/oauth/oauth/v2";
+const AUTH_BASE_URL: &str = "https://sso.myfox.io/oauth/oauth/v2";
 const USER_AGENT: &str = "Somfy Protect";
 
 #[derive(Default)]

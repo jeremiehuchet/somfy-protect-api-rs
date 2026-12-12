@@ -15,7 +15,7 @@ use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, Middleware, Next, 
 
 use self::somfy_oauth2::{OAuth2TokenResponse, SomfyOAuth2Client};
 
-const AUTH_BASE_URL: &str = "https://accounts.somfy.com/oauth/oauth/v2";
+const AUTH_BASE_URL: &str = "https://sso.myfox.io/oauth/oauth/v2";
 const AUTH_TIME_DRIFT: Duration = Duration::from_secs(30);
 
 pub(crate) struct SomfyAuthMiddlewareBuilder {
@@ -214,9 +214,10 @@ mod tests {
 
     fn login_mock(server: &MockServer) -> Mock {
         server.mock(|when, then| {
-            when.path("/token")
-                .header("Authorization", "Basic Y2xpZW50X2lkOmNsaWVudF9zZWNyZXQ=")
-                .body("grant_type=password&username=username&password=password");
+            when.path("/token/jwt")
+                .body_includes("grant_type=password&username=username&password=password")
+                .body_includes("client_id=client_id&client_secret=client_secret")
+                .header_missing("Authorization");
             then.status(200).body(
                 r#"
                 {
@@ -232,9 +233,10 @@ mod tests {
 
     fn refresh_mock(server: &MockServer) -> Mock {
         server.mock(|when, then| {
-            when.path("/token")
-                .header("Authorization", "Basic Y2xpZW50X2lkOmNsaWVudF9zZWNyZXQ=")
-                .body("grant_type=refresh_token&refresh_token=refresh_token_from_login");
+            when.path("/token/jwt")
+                .body_includes("grant_type=refresh_token&refresh_token=refresh_token_from_login")
+                .body_includes("client_id=client_id&client_secret=client_secret")
+                .header_missing("Authorization");
             then.status(200).body(
                 r#"
                 {
@@ -250,9 +252,10 @@ mod tests {
 
     fn refresh_mock_forbidden(server: &MockServer) -> Mock {
         server.mock(|when, then| {
-            when.path("/token")
-                .header("Authorization", "Basic Y2xpZW50X2lkOmNsaWVudF9zZWNyZXQ=")
-                .body("grant_type=refresh_token&refresh_token=refresh_token_from_login");
+            when.path("/token/jwt")
+                .body_includes("grant_type=refresh_token&refresh_token=refresh_token_from_login")
+                .body_includes("client_id=client_id&client_secret=client_secret")
+                .header_missing("Authorization");
             then.status(401).body(
                 r#"
                 {
@@ -362,9 +365,9 @@ mod somfy_oauth2 {
     use oauth2::{
         basic::{BasicClient, BasicErrorResponseType, BasicTokenType},
         http::StatusCode,
-        AuthUrl, ClientId, ClientSecret, EmptyExtraTokenFields, HttpRequest, HttpResponse,
-        RefreshToken, RequestTokenError, ResourceOwnerPassword, ResourceOwnerUsername,
-        StandardErrorResponse, StandardTokenResponse, TokenUrl,
+        AuthType, AuthUrl, ClientId, ClientSecret, EmptyExtraTokenFields, HttpRequest,
+        HttpResponse, RefreshToken, RequestTokenError, ResourceOwnerPassword,
+        ResourceOwnerUsername, StandardErrorResponse, StandardTokenResponse, TokenUrl,
     };
     use reqwest_middleware::ClientWithMiddleware;
 
@@ -394,9 +397,13 @@ mod somfy_oauth2 {
                 AuthUrl::new(format!("{base_url}/auth"))
                     .expect("Invalid authorization endpoint URL"),
                 Some(
-                    TokenUrl::new(format!("{base_url}/token")).expect("Invalid token endpoint URL"),
+                    TokenUrl::new(format!("{base_url}/token/jwt"))
+                        .expect("Invalid token endpoint URL"),
                 ),
-            );
+            )
+            // Like the Somfy Protect mobile app, send the client credentials in
+            // the request body: the SSO answers invalid_client otherwise.
+            .set_auth_type(AuthType::RequestBody);
             Self {
                 http_client,
                 oauth2_client,
