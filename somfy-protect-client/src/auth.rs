@@ -140,7 +140,16 @@ impl Middleware for SomfyAuthMiddleware {
                 next.run(request, extensions).await
             }
             Err(error) => {
-                warn!("Unable to login to Somfy Protect API: {error}");
+                match &error {
+                    RequestTokenError::ServerResponse(response) => warn!(
+                        "Unable to login to Somfy Protect API: {} ({})",
+                        response.error(),
+                        response
+                            .error_description()
+                            .map_or("no description", |d| d.as_str())
+                    ),
+                    _ => warn!("Unable to login to Somfy Protect API: {error}"),
+                }
                 next.run(request, extensions).await
             }
         }
