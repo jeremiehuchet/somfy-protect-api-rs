@@ -3,18 +3,15 @@ use reqwest_middleware::{ClientBuilder, Middleware};
 use somfy_protect_openapi::{
     apis::{
         configuration::Configuration,
-        device_api::{
-            self, GetCompatibleDevicesError, GetCompatibleDevicesParams, GetInstalledDevicesError,
-            GetInstalledDevicesParams,
-        },
-        site_api::{self, SiteGetListError},
-        Error,
+        device_api::{self, GetCompatibleDevicesParams, GetInstalledDevicesParams},
+        site_api::{self, ChangeSecurityLevelParams, SiteAlarmStopParams},
     },
-    models::{DeviceCompatibility, DeviceOutput, SiteOutput},
+    models::{security, DeviceCompatibility, DeviceOutput, Security, SiteOutput},
 };
 use std::sync::Arc;
 
 use crate::auth::SomfyAuthMiddlewareBuilder;
+use crate::{SecurityLevel, SomfyProtectError};
 
 const API_BASE_URL: &str = "https://api.myfox.io/v3";
 const AUTH_BASE_URL: &str = "https://sso.myfox.io/oauth/oauth/v2";
@@ -107,7 +104,7 @@ pub struct SomfyProtectClient {
 }
 
 impl SomfyProtectClient {
-    pub async fn list_sites(&self) -> Result<Vec<SiteOutput>, Error<SiteGetListError>> {
+    pub async fn list_sites(&self) -> Result<Vec<SiteOutput>, SomfyProtectError> {
         let sites_response = site_api::site_get_list(&self.configuration).await?;
         Ok(sites_response.items)
     }
@@ -115,7 +112,7 @@ impl SomfyProtectClient {
     pub async fn list_devices(
         &self,
         site_id: String,
-    ) -> Result<Vec<DeviceOutput>, Error<GetInstalledDevicesError>> {
+    ) -> Result<Vec<DeviceOutput>, SomfyProtectError> {
         let devices_response = device_api::get_installed_devices(
             &self.configuration,
             GetInstalledDevicesParams { site_id },
@@ -127,7 +124,7 @@ impl SomfyProtectClient {
     pub async fn list_compatible_devices(
         &self,
         site_id: String,
-    ) -> Result<Vec<DeviceCompatibility>, Error<GetCompatibleDevicesError>> {
+    ) -> Result<Vec<DeviceCompatibility>, SomfyProtectError> {
         let compatible_devices_response = device_api::get_compatible_devices(
             &self.configuration,
             GetCompatibleDevicesParams { site_id },
@@ -135,15 +132,52 @@ impl SomfyProtectClient {
         .await?;
         Ok(compatible_devices_response.items)
     }
+
+    /// Arms, partially arms or disarms a site. The API runs the change as an asynchronous
+    /// job: the new level is confirmed by the site and by a `security.level.change` event.
+    pub async fn change_security_level(
+        &self,
+        site_id: String,
+        level: SecurityLevel,
+    ) -> Result<(), SomfyProtectError> {
+        let status = match level {
+            SecurityLevel::Disarmed => security::Status::Disarmed,
+            SecurityLevel::Partial => security::Status::Partial,
+            SecurityLevel::Armed => security::Status::Armed,
+        };
+        site_api::change_security_level(
+            &self.configuration,
+            ChangeSecurityLevelParams {
+                site_id,
+                security_level: Security::new(status),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Stops the ongoing alarm of a site (sirens included).
+    pub async fn stop_alarm(&self, site_id: String) -> Result<(), SomfyProtectError> {
+        site_api::site_alarm_stop(&self.configuration, SiteAlarmStopParams { site_id }).await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use httpmock::{Method::GET, MockServer};
+    use httpmock::{
+        Method::{GET, PUT},
+        MockServer,
+    };
     use somfy_protect_openapi::apis::configuration::Configuration;
 
     use super::SomfyProtectClient;
+    use crate::{SecurityLevel, SomfyProtectError};
 
+    const SITE_ID: &str = "Szr5IxqYraaPqh2FFGNms2BQUT0R0hNT";
+    const JOB: &str = r#"{"job_id": "job", "site_id": "Szr5IxqYraaPqh2FFGNms2BQUT0R0hNT", "user_id": "user", "state": "pending"}"#;
+
+    /// A client that calls the API mock without authentication.
     fn somfy_protect_client(server: &MockServer) -> SomfyProtectClient {
         SomfyProtectClient {
             configuration: Configuration {
@@ -151,6 +185,80 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[tokio::test]
+    async fn can_change_security_level() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(PUT)
+                .path(format!("/api/site/{SITE_ID}/security"))
+                .json_body(serde_json::json!({"status": "partial"}));
+            then.status(200).body(JOB);
+        });
+
+        somfy_protect_client(&server)
+            .change_security_level(SITE_ID.to_string(), SecurityLevel::Partial)
+            .await
+            .expect("a successful security level change");
+
+        mock.assert();
+    }
+
+    #[tokio::test]
+    async fn can_stop_alarm() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(PUT)
+                .path(format!("/api/site/{SITE_ID}/alarm/stop"));
+            then.status(200).body(JOB);
+        });
+
+        somfy_protect_client(&server)
+            .stop_alarm(SITE_ID.to_string())
+            .await
+            .expect("a successful alarm stop");
+
+        mock.assert();
+    }
+
+    #[tokio::test]
+    async fn refused_credentials_are_unauthorized() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(PUT)
+                .path(format!("/api/site/{SITE_ID}/alarm/stop"));
+            then.status(401).body("{}");
+        });
+
+        let error = somfy_protect_client(&server)
+            .stop_alarm(SITE_ID.to_string())
+            .await
+            .expect_err("a refused call");
+
+        assert!(
+            matches!(error, SomfyProtectError::Unauthorized(_)),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn other_failures_keep_status_and_body() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/api/site");
+            then.status(503).body("unavailable");
+        });
+
+        let error = somfy_protect_client(&server)
+            .list_sites()
+            .await
+            .expect_err("a failed call");
+
+        assert!(
+            matches!(&error, SomfyProtectError::Http { status: 503, body } if body == "unavailable"),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]

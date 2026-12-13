@@ -2,7 +2,7 @@ use reqwest::{header::CONTENT_TYPE, Client};
 use serde_json::Value;
 use somfy_protect_client::{
     client::{SomfyProtectClient, SomfyProtectClientBuilder},
-    websocket::SomfyWebsocketClientBuilder,
+    websocket::{SomfyWebsocketClient, SomfyWebsocketClientBuilder},
 };
 use testcontainers::{
     core::{ContainerPort, WaitFor},
@@ -36,7 +36,7 @@ async fn client_for(container: &ContainerAsync<GenericImage>) -> SomfyProtectCli
         .build()
 }
 
-async fn websocket_for(container: &ContainerAsync<GenericImage>) -> SomfyWebsocketClientBuilder {
+async fn websocket_for(container: &ContainerAsync<GenericImage>) -> SomfyWebsocketClient {
     let listening_port = container
         .ports()
         .await
@@ -45,6 +45,10 @@ async fn websocket_for(container: &ContainerAsync<GenericImage>) -> SomfyWebsock
         .unwrap();
     SomfyWebsocketClientBuilder::default()
         .with_url(format!("ws://127.0.0.1:{listening_port}/websocket"))
+        .with_auth_base_url(format!("http://127.0.0.1:{listening_port}/auth"))
+        .with_client_credentials("somfy", "somfy secret")
+        .with_user_credentials("user@somfy.com", "user password")
+        .build()
 }
 
 async fn assert_mock_invocation_count(
@@ -256,7 +260,6 @@ mod websocket {
     use anyhow::Error;
 
     use futures_util::StreamExt;
-    use oauth2::AccessToken;
     use somfy_protect_client::websocket::{
         AlarmDetails, Diagnosis, EventData, EventMessage, SecurityLevel, SiteDiagnosis,
     };
@@ -304,11 +307,7 @@ mod websocket {
     #[tokio::test]
     async fn can_open_and_close_connection() {
         let container = start_somfy_mock().await;
-        let (connection, event_stream) = websocket_for(&container)
-            .await
-            .connect(AccessToken::new("valid-token".into()))
-            .await
-            .unwrap();
+        let (connection, event_stream) = websocket_for(&container).await.connect().await.unwrap();
         let mut event_stream = Box::pin(event_stream);
         let first = event_stream.next().await.unwrap().unwrap();
         assert_eq!(
@@ -379,11 +378,7 @@ mod websocket {
         )
         .await;
 
-        let (connection, event_stream) = websocket_for(&container)
-            .await
-            .connect(AccessToken::new("valid-token".into()))
-            .await
-            .unwrap();
+        let (connection, event_stream) = websocket_for(&container).await.connect().await.unwrap();
 
         assert_event_sequence(
             event_stream,
@@ -480,11 +475,7 @@ mod websocket {
         )
         .await;
 
-        let (connection, event_stream) = websocket_for(&container)
-            .await
-            .connect(AccessToken::new("valid-token".into()))
-            .await
-            .unwrap();
+        let (connection, event_stream) = websocket_for(&container).await.connect().await.unwrap();
 
         assert_event_sequence(
             event_stream,
@@ -573,11 +564,7 @@ mod websocket {
         )
         .await;
 
-        let (connection, event_stream) = websocket_for(&container)
-            .await
-            .connect(AccessToken::new("valid-token".into()))
-            .await
-            .unwrap();
+        let (connection, event_stream) = websocket_for(&container).await.connect().await.unwrap();
 
         assert_event_sequence(
             event_stream,
@@ -664,11 +651,7 @@ mod websocket {
         )
         .await;
 
-        let (connection, event_stream) = websocket_for(&container)
-            .await
-            .connect(AccessToken::new("valid-token".into()))
-            .await
-            .unwrap();
+        let (connection, event_stream) = websocket_for(&container).await.connect().await.unwrap();
 
         assert_event_sequence(
             event_stream,
@@ -726,11 +709,7 @@ mod websocket {
         )
         .await;
 
-        let (connection, event_stream) = websocket_for(&container)
-            .await
-            .connect(AccessToken::new("valid-token".into()))
-            .await
-            .unwrap();
+        let (connection, event_stream) = websocket_for(&container).await.connect().await.unwrap();
 
         assert_event_sequence(
             event_stream,
@@ -793,11 +772,7 @@ mod websocket {
         )
         .await;
 
-        let (connection, event_stream) = websocket_for(&container)
-            .await
-            .connect(AccessToken::new("valid-token".into()))
-            .await
-            .unwrap();
+        let (connection, event_stream) = websocket_for(&container).await.connect().await.unwrap();
 
         assert_event_sequence(
             event_stream,
@@ -858,11 +833,7 @@ mod websocket {
         )
         .await;
 
-        let (connection, event_stream) = websocket_for(&container)
-            .await
-            .connect(AccessToken::new("valid-token".into()))
-            .await
-            .unwrap();
+        let (connection, event_stream) = websocket_for(&container).await.connect().await.unwrap();
 
         assert_event_sequence(
             event_stream,

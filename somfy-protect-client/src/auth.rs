@@ -7,13 +7,13 @@ use async_trait::async_trait;
 use http::Extensions;
 use log::{debug, warn};
 use oauth2::{
-    ClientId, ClientSecret, RefreshToken, RequestTokenError, ResourceOwnerPassword,
+    AccessToken, ClientId, ClientSecret, RefreshToken, RequestTokenError, ResourceOwnerPassword,
     ResourceOwnerUsername, TokenResponse,
 };
 use reqwest::{header::AUTHORIZATION, Client, Request, Response};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, Middleware, Next, Result};
 
-use self::somfy_oauth2::{OAuth2TokenResponse, SomfyOAuth2Client};
+use self::somfy_oauth2::{OAuth2TokenError, OAuth2TokenResponse, SomfyOAuth2Client};
 
 const AUTH_BASE_URL: &str = "https://sso.myfox.io/oauth/oauth/v2";
 const AUTH_TIME_DRIFT: Duration = Duration::from_secs(30);
@@ -84,14 +84,9 @@ pub(crate) struct SomfyAuthMiddleware {
     auth: Arc<RwLock<SomfyAuth>>,
 }
 
-#[async_trait]
-impl Middleware for SomfyAuthMiddleware {
-    async fn handle(
-        &self,
-        request: Request,
-        extensions: &mut Extensions,
-        next: Next<'_>,
-    ) -> Result<Response> {
+impl SomfyAuthMiddleware {
+    /// Returns a valid access token, logging in or refreshing the current one when needed.
+    pub(crate) async fn access_token(&self) -> std::result::Result<AccessToken, OAuth2TokenError> {
         let status = { self.auth.read().unwrap().status() };
 
         let token = match status {
@@ -125,34 +120,51 @@ impl Middleware for SomfyAuthMiddleware {
         };
         match token {
             Ok(token) => {
-                {
-                    let mut auth_rw = self.auth.write().unwrap();
-                    auth_rw.update(&token);
-                }
-                let access_token = token.access_token();
-                let mut request = request
-                    .try_clone()
-                    .expect("Request body should be clonable (it should not be a stream)");
-                request.headers_mut().insert(
-                    AUTHORIZATION,
-                    format!("Bearer {}", access_token.secret()).parse().unwrap(),
-                );
-                next.run(request, extensions).await
+                self.auth.write().unwrap().update(&token);
+                Ok(token.access_token().clone())
             }
             Err(error) => {
-                match &error {
-                    RequestTokenError::ServerResponse(response) => warn!(
-                        "Unable to login to Somfy Protect API: {} ({})",
-                        response.error(),
-                        response
-                            .error_description()
-                            .map_or("no description", |d| d.as_str())
-                    ),
-                    _ => warn!("Unable to login to Somfy Protect API: {error}"),
-                }
-                next.run(request, extensions).await
+                warn!(
+                    "Unable to login to Somfy Protect API: {}",
+                    describe_token_error(&error)
+                );
+                Err(error)
             }
         }
+    }
+}
+
+/// Describes a token request failure, with the OAuth2 error and its description when the
+/// authorization server answered.
+pub(crate) fn describe_token_error(error: &OAuth2TokenError) -> String {
+    match error {
+        RequestTokenError::ServerResponse(response) => format!(
+            "{} ({})",
+            response.error(),
+            response
+                .error_description()
+                .map_or("no description", |d| d.as_str())
+        ),
+        _ => error.to_string(),
+    }
+}
+
+#[async_trait]
+impl Middleware for SomfyAuthMiddleware {
+    async fn handle(
+        &self,
+        mut request: Request,
+        extensions: &mut Extensions,
+        next: Next<'_>,
+    ) -> Result<Response> {
+        // Without a token the request goes out unauthenticated: the API answers 401.
+        if let Ok(access_token) = self.access_token().await {
+            request.headers_mut().insert(
+                AUTHORIZATION,
+                format!("Bearer {}", access_token.secret()).parse().unwrap(),
+            );
+        }
+        next.run(request, extensions).await
     }
 }
 
@@ -380,9 +392,9 @@ mod somfy_oauth2 {
     };
     use reqwest_middleware::ClientWithMiddleware;
 
-    pub(super) type OAuth2TokenResponse =
+    pub(crate) type OAuth2TokenResponse =
         StandardTokenResponse<EmptyExtraTokenFields, BasicTokenType>;
-    pub(super) type OAuth2TokenError = RequestTokenError<
+    pub(crate) type OAuth2TokenError = RequestTokenError<
         oauth2::reqwest::Error<reqwest::Error>,
         StandardErrorResponse<BasicErrorResponseType>,
     >;

@@ -2,6 +2,7 @@ use anyhow::anyhow;
 use anyhow::Error;
 use anyhow::Result;
 
+use crate::auth::{describe_token_error, SomfyAuthMiddleware, SomfyAuthMiddlewareBuilder};
 use futures_util::lock::Mutex;
 use futures_util::stream::SplitSink;
 use futures_util::SinkExt;
@@ -12,7 +13,6 @@ use log::debug;
 use log::info;
 use log::trace;
 use log::warn;
-use oauth2::AccessToken;
 use serde_derive::Deserialize;
 use serde_derive::Serialize;
 
@@ -26,31 +26,89 @@ use tokio_tungstenite::WebSocketStream;
 const WEBSOCKET_BASE_URL: &str = "wss://websocket.myfox.io/events/websocket";
 const KEEPALIVE_INTERVAL_SECONDS: u64 = 45;
 
+/// Builds a [`SomfyWebsocketClient`]. Like `SomfyProtectClientBuilder`, it takes the OAuth2
+/// client and user credentials: the WebSocket client logs in on its own.
+#[derive(Default)]
 pub struct SomfyWebsocketClientBuilder {
-    url: String,
+    url: Option<String>,
+    auth_base_url: Option<String>,
+    client_credentials: Option<(String, String)>,
+    user_credentials: Option<(String, String)>,
 }
 
-impl Default for SomfyWebsocketClientBuilder {
-    fn default() -> Self {
-        Self {
-            url: WEBSOCKET_BASE_URL.to_string(),
+impl SomfyWebsocketClientBuilder {
+    pub fn with_url<S: Into<String>>(mut self, url: S) -> Self {
+        self.url = Some(url.into());
+        self
+    }
+
+    pub fn with_auth_base_url<S: Into<String>>(mut self, base_url: S) -> Self {
+        self.auth_base_url = Some(base_url.into());
+        self
+    }
+
+    pub fn with_client_credentials<S: Into<String>>(
+        mut self,
+        client_id: S,
+        client_secret: S,
+    ) -> Self {
+        self.client_credentials = Some((client_id.into(), client_secret.into()));
+        self
+    }
+
+    pub fn with_user_credentials<S: Into<String>>(mut self, username: S, password: S) -> Self {
+        self.user_credentials = Some((username.into(), password.into()));
+        self
+    }
+
+    pub fn build(&self) -> SomfyWebsocketClient {
+        let (client_id, client_secret) = self.client_credentials.clone().expect(
+            "ClientId and ClientSecret are required to authenticate with Somfy Protect API",
+        );
+        let (username, password) = self
+            .user_credentials
+            .clone()
+            .expect("Username and password is required to authenticate with Somfy Protect API");
+        let mut auth = SomfyAuthMiddlewareBuilder::default()
+            .with_client_credentials(client_id, client_secret)
+            .with_user_credentials(username, password);
+        if let Some(auth_base_url) = &self.auth_base_url {
+            auth = auth.with_base_url(auth_base_url.clone());
+        }
+        SomfyWebsocketClient {
+            url: self
+                .url
+                .clone()
+                .unwrap_or_else(|| WEBSOCKET_BASE_URL.to_string()),
+            auth: auth.build(),
         }
     }
 }
 
-impl SomfyWebsocketClientBuilder {
-    pub fn with_url(mut self, url: String) -> Self {
-        self.url = url;
-        self
-    }
+/// Subscribes to the Somfy Protect real-time events. It keeps its own access token,
+/// separate from the one of `SomfyProtectClient`.
+#[derive(Clone)]
+pub struct SomfyWebsocketClient {
+    url: String,
+    auth: SomfyAuthMiddleware,
+}
 
+impl SomfyWebsocketClient {
+    /// Opens a WebSocket connection, logging in or refreshing the access token first when
+    /// needed. Events come on the returned stream; the connection sends the acks and the
+    /// keepalive pings, so keep it as long as the stream.
     pub async fn connect(
         &self,
-        token: AccessToken,
     ) -> Result<(
         SomfyWebsocketConnection,
         impl Stream<Item = Result<EventMessage>>,
     )> {
+        let token = self.auth.access_token().await.map_err(|error| {
+            anyhow!(
+                "Somfy Protect login failed: {}",
+                describe_token_error(&error)
+            )
+        })?;
         info!("Connecting to {}", self.url);
         let url = url::Url::parse_with_params(&self.url, &[("token", token.secret())])?;
         let (ws_stream, _initial_message) = connect_async(url.as_str()).await?;
@@ -345,5 +403,37 @@ impl Into<TungsteniteMessage> for EventAck {
     fn into(self) -> TungsteniteMessage {
         let ack_body = serde_json::to_string(&self).unwrap();
         TungsteniteMessage::Text(ack_body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use httpmock::{Method::POST, MockServer};
+
+    use super::SomfyWebsocketClientBuilder;
+
+    #[tokio::test]
+    async fn refused_login_fails_before_connecting() {
+        let server = MockServer::start();
+        let login_mock = server.mock(|when, then| {
+            when.method(POST).path("/auth/token/jwt");
+            then.status(400)
+                .header("content-type", "application/json")
+                .body(r#"{"error": "invalid_grant", "error_description": "bad password"}"#);
+        });
+        let client = SomfyWebsocketClientBuilder::default()
+            .with_url(format!("ws://{}/websocket", server.address()))
+            .with_auth_base_url(format!("{}/auth", server.base_url()))
+            .with_client_credentials("client_id", "client_secret")
+            .with_user_credentials("username", "password")
+            .build();
+
+        let error = match client.connect().await {
+            Ok(_) => panic!("a refused login"),
+            Err(error) => error,
+        };
+
+        login_mock.assert();
+        assert!(error.to_string().contains("bad password"), "{error:#}");
     }
 }

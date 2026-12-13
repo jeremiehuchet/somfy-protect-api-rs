@@ -116,7 +116,7 @@ app.ws('/websocket', (ws, req) => {
     global.wsMessagesReceived.push(JSON.parse(msg))
   })
 
-  if (req.query.token === 'valid-token') {
+  if (req.query.token === 'valid_access_token') {
     console.info('/websocket Connect')
 
     ws.send(JSON.stringify({
